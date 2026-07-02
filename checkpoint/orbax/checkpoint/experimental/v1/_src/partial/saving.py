@@ -123,14 +123,14 @@ def save(
 
   ### Additions vs. Replacements
 
-  The provided `state` represents a set of updates.
-  - If a key in `state` (e.g., 'metrics') does not exist in the on-disk
-    checkpoint, it is treated as an **addition**. In other words, the sets of
-    keys of the on-disk PyTree and the provided `state` are disjoint.
-  - If a key (e.g., 'step') already exists, its value is **replaced**. In other
-    words, the sets of keys of the on-disk PyTree and the provided `state`
-    overlap. Replacements are currently NOT supported. Please reach out to the
-    Orbax team if you need this functionality.
+  The provided ``state`` represents a set of updates.
+    - If a key in `state` (e.g., 'metrics') does not exist in the on-disk
+      checkpoint, it is treated as an **addition**. In other words, the sets of
+      keys of the on-disk PyTree and the provided `state` are disjoint.
+    - If a key (e.g., 'step') already exists, its value is **replaced**. In
+      other words, the sets of keys of the on-disk PyTree and the provided
+      `state` overlap. Replacements are currently NOT supported. Please reach
+      out to the Orbax team if you need this functionality.
 
   See :py:func:`~.v1.save` for general
   PyTree saving documentation.
@@ -204,12 +204,12 @@ def save_async(
 
   ### Additions vs. Replacements
 
-  The provided `state` represents a set of updates.
-  - If a key in `state` (e.g., 'metrics') does not exist in the on-disk
-    checkpoint, it is treated as an **addition**.
-  - If a key (e.g., 'step') already exists, its value is **replaced**.
-    Replacements are currently NOT supported. Please reach out to the Orbax team
-    if you need this functionality.
+  The provided ``state`` represents a set of updates.
+    - If a key in `state` (e.g., 'metrics') does not exist in the on-disk
+      checkpoint, it is treated as an **addition**.
+    - If a key (e.g., 'step') already exists, its value is **replaced**.
+      Replacements are currently NOT supported. Please reach out to the Orbax
+      team if you need this functionality.
 
   See :py:func:`~.v1.save_async` for general
   PyTree saving documentation.
@@ -528,6 +528,7 @@ def finalize(path: path_types.PathLike) -> None:
 
 
   ### Example::
+
     path = '/path/to/my/checkpoint'
 
     # These calls write to a temporary, versioned directory, not the final path.
