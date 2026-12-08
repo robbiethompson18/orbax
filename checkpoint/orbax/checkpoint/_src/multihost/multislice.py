@@ -17,7 +17,7 @@
 import functools
 import math
 import os
-from typing import Any, Optional, Set, Union
+from typing import Any, Optional, Sequence, Set, Union
 
 from absl import logging
 import jax
@@ -376,6 +376,200 @@ def broadcast_one_replica_to_all(
     jax.tree.map(lambda x: x.delete(), subtree)
     out_subtree = _merge_globalized_replicas(
         globalized_sharded_subtree, global_mesh
+    )
+    out_tree.extend(out_subtree)
+    jax.block_until_ready(out_subtree)
+    start = end
+
+  if is_source:
+    logging.info('Total number of broadcasts: %d', num_broadcasts)
+  return tuple(out_tree), num_broadcasts
+
+
+def _globalize_replica_arrays_multi_axis(
+    inp: jax.Array,
+    replica_axis_indices: Sequence[int],
+    global_mesh: jax.sharding.Mesh,
+    is_source: bool,
+) -> jax.Array:
+  """Like `_globalize_single_replica_arrays`, but over multiple mesh axes.
+
+  All axes in `replica_axis_indices` are treated as replica axes for this
+  leaf (the caller is responsible for knowing that this leaf is genuinely
+  replicated across all of them -- unlike the single-axis version, this
+  does not attempt to auto-detect which axes are idle per leaf). Prepends
+  one new leading dimension per axis instead of just one, so the later
+  merge/broadcast sums over -- and therefore communicates across -- all of
+  them at once instead of only the first.
+  """
+  sharding = inp.sharding
+  if not isinstance(sharding, jax.sharding.NamedSharding):
+    raise ValueError(
+        'Must provide input arrays with NamedSharding. '
+        f'Got {type(sharding)} instead.'
+    )
+  local_replica_shape = inp.shape
+  replica_axis_names = [
+      global_mesh.axis_names[i] for i in replica_axis_indices
+  ]
+  for name in replica_axis_names:
+    assert name not in sharding.spec, (
+        f'Replica axis name {name} already exists in sharding.spec'
+        f' {sharding.spec}'
+    )
+
+  num_new_axes = len(replica_axis_indices)
+  global_shape = (
+      tuple(global_mesh.devices.shape[i] for i in replica_axis_indices)
+      + local_replica_shape
+  )
+  global_spec = jax.sharding.PartitionSpec(*replica_axis_names, *sharding.spec)
+  global_sharding = jax.sharding.NamedSharding(global_mesh, global_spec)
+
+  source_device_map = {}
+  if is_source:
+    for s in inp.addressable_shards:
+      sd_mesh = jax.sharding.Mesh(np.array([s.device]), ('_single',))
+      expand_axes = tuple(range(num_new_axes))
+      if hasattr(jax, 'set_mesh'):
+        with jax.set_mesh(sd_mesh):
+          source_device_map[s.device] = jnp.expand_dims(s.data, axis=expand_axes)
+      else:
+        with sd_mesh:
+          source_device_map[s.device] = jnp.expand_dims(s.data, axis=expand_axes)
+
+  device_buffers = []
+  for d, index in global_sharding.addressable_devices_indices_map(
+      global_shape
+  ).items():
+    if d in source_device_map:
+      device_buffers.append(source_device_map[d])
+    else:
+      slice_shape = _get_slice_shape(index, global_shape)  # pyrefly: ignore[bad-argument-type]
+      sd_mesh = jax.sharding.Mesh(np.array([d]), ('_single',))
+      if hasattr(jax, 'set_mesh'):
+        with jax.set_mesh(sd_mesh):
+          zero_data = jnp.zeros(slice_shape, dtype=inp.dtype, device=d)
+      else:
+        with sd_mesh:
+          zero_data = jnp.zeros(slice_shape, dtype=inp.dtype, device=d)
+      device_buffers.append(zero_data)
+
+  return jax.make_array_from_single_device_arrays(
+      global_shape,
+      global_sharding,
+      device_buffers,
+      dtype=inp.dtype,
+  )
+
+
+def _merge_globalized_replicas_multi_axis(
+    globalized_tree: tuple[jax.Array, ...],
+    global_mesh: jax.sharding.Mesh,
+    num_new_axes: int,
+):
+  """Like `_merge_globalized_replicas`, but sums over the first `num_new_axes`
+  leading axes instead of just axis 0."""
+  sum_axes = tuple(range(num_new_axes))
+  out_sharding = jax.tree.map(
+      lambda x: jax.sharding.NamedSharding(
+          global_mesh,
+          jax.sharding.PartitionSpec(*x.sharding.spec[num_new_axes:]),
+      ),
+      globalized_tree,
+  )
+  out_subtree = jax.jit(
+      lambda tree: jax.tree.map(
+          functools.partial(jnp.sum, axis=sum_axes), tree
+      ),
+      out_shardings=out_sharding,
+  )(globalized_tree)
+  return out_subtree
+
+
+def broadcast_replicas_to_all_multi_axis(
+    in_tree: tuple[jax.Array, ...],
+    global_mesh: jax.sharding.Mesh,
+    replica_axis_indices: Sequence[int],
+    is_source: bool,
+    memory_limit_bytes: Optional[Union[int, None]] = None,
+    memory_scaling_factor: Optional[float] = 0.75,
+) -> tuple[tuple[jax.Array, ...], int]:
+  """Like `broadcast_one_replica_to_all`, but broadcasts over several mesh
+  axes at once instead of just one.
+
+  Use this instead of `broadcast_one_replica_to_all` when every leaf in
+  `in_tree` is genuinely replicated across *all* of `replica_axis_indices`
+  (not just the usual single replica axis) -- for example, small
+  parameters (norm scale/bias, etc.) that are unsharded on an FSDP axis in
+  addition to being replicated across the usual multi-slice replica axis.
+  Broadcasting over both axes in one combined operation uses their
+  combined ICI bandwidth instead of leaving the second axis's links idle
+  during the broadcast, the same way `_globalize_single_replica_arrays` /
+  `_merge_globalized_replicas` already do for the single-axis case.
+
+  This does not attempt to detect per-leaf which axes are idle -- unlike
+  `broadcast_one_replica_to_all`, every leaf passed in here is assumed to
+  share the same set of replica axes. Mixed trees, where different leaves
+  are replicated over different axis sets, aren't handled by this function
+  and would need a further per-leaf-aware extension.
+
+  Args:
+    in_tree: pytree to be broadcast. Shardings should correspond to the
+      origin replica, and must not already use any of the axes named in
+      `replica_axis_indices`.
+    global_mesh: global mesh.
+    replica_axis_indices: mesh axis indices along which the data is
+      replicated (all of them, jointly).
+    is_source: indicates if the current host is in the origin replica
+      along all of `replica_axis_indices`.
+    memory_limit_bytes: memory limit for broadcasting in bytes.
+    memory_scaling_factor: indicates the fraction of the estimated
+      available memory to be used when broadcasting data.
+
+  Returns:
+     Tuple containing:
+      - pytree with broadcasted data
+      - number of broadcasts performed.
+  """
+  if memory_limit_bytes is None:
+    memory_limit_bytes = get_available_memory(in_tree, memory_scaling_factor)  # pyrefly: ignore[bad-argument-type]
+    logging.info('Using available memory of %d bytes.', memory_limit_bytes)
+
+  num_new_axes = len(replica_axis_indices)
+  tree_len = len(in_tree)
+  start = 0
+  out_tree = []
+  num_broadcasts = 0
+  while start < tree_len:
+    subtree = []
+    current_memory = 0
+    end = start
+    if tree_memory_per_device(in_tree[start]) > memory_limit_bytes:
+      subtree.append(in_tree[end])
+      end += 1
+    else:
+      while end < tree_len and (
+          current_memory + tree_memory_per_device(in_tree[end])
+          <= memory_limit_bytes
+      ):
+        subtree.append(in_tree[end])
+        current_memory += tree_memory_per_device(in_tree[end])
+        end += 1
+    subtree = tuple(subtree)
+    num_broadcasts += 1
+    globalized_sharded_subtree = jax.tree.map(
+        functools.partial(
+            _globalize_replica_arrays_multi_axis,
+            replica_axis_indices=replica_axis_indices,
+            global_mesh=global_mesh,
+            is_source=is_source,
+        ),
+        subtree,
+    )
+    jax.tree.map(lambda x: x.delete(), subtree)
+    out_subtree = _merge_globalized_replicas_multi_axis(
+        globalized_sharded_subtree, global_mesh, num_new_axes
     )
     out_tree.extend(out_subtree)
     jax.block_until_ready(out_subtree)
